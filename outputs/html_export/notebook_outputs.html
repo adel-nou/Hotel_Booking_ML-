@@ -1,0 +1,405 @@
+<!doctype html><html><head><meta charset='utf-8'><title>Notebook Outputs</title><style>
+body{font-family:Segoe UI,Arial,sans-serif;max-width:1100px;margin:24px auto;padding:0 16px;background:#f8fafc;color:#0f172a}
+.cell{background:#fff;border:1px solid #e2e8f0;border-radius:8px;padding:14px;margin-bottom:16px}
+.md{background:#fffbeb;border-color:#fde68a}
+pre{background:#0f172a;color:#e2e8f0;padding:12px;border-radius:6px;overflow-x:auto;font-size:13px;white-space:pre-wrap}
+.out{background:#f1f5f9;color:#111827;border:1px solid #cbd5e1;margin-top:8px;border-radius:6px;padding:8px}
+.out pre{background:transparent;color:#111827;padding:4px;margin:0}
+img{max-width:100%;height:auto;border-radius:4px;margin-top:8px;display:block}
+.tag{font-size:12px;color:#475569;margin-bottom:6px;font-weight:600}
+</style></head><body><div class='cell md'><div class='tag'>Markdown Cell 0</div><pre># CSE382 End-to-End ML Project ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â Hotel Cancellation
+
+Expanded standalone review copy based on the three notebooks available in Classification/ and the supplied project brief. It has a new filename; it does not replace or remove any existing file.
+
+**Prediction point:** initial booking creation or confirmation, before arrival and before post-booking operational updates. Use only information captured by that moment. Confirm field timestamps with the data owner.
+
+The searches, neural network, stacking, PCA, and LDA can take substantial time. The notebook does not install dependencies. XGBoost must already be available. The artifact cell checks for existing files and refuses to overwrite them.</pre></div><div class='cell md'><div class='tag'>Markdown Cell 1</div><pre>## 1. Setup and data validation
+
+Load H2_clean.csv using a configurable repository-relative or Downloads path. Validate the binary target. No learned preprocessing occurs before the holdout split.</pre></div><div class='cell'><div class='tag'>Code Cell 2</div><pre>from pathlib import Path
+from datetime import datetime, timezone
+import calendar, json, time
+import joblib, matplotlib.pyplot as plt
+import numpy as np, pandas as pd
+from sklearn.base import clone
+from sklearn.compose import ColumnTransformer
+from sklearn.decomposition import PCA
+from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
+from sklearn.ensemble import RandomForestClassifier, StackingClassifier
+from sklearn.feature_selection import VarianceThreshold
+from sklearn.impute import SimpleImputer
+from sklearn.inspection import permutation_importance
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import accuracy_score, average_precision_score, classification_report, confusion_matrix, f1_score, precision_score, recall_score, roc_auc_score, ConfusionMatrixDisplay
+from sklearn.model_selection import RandomizedSearchCV, StratifiedKFold, cross_val_predict, train_test_split, cross_validate
+from sklearn.neural_network import MLPClassifier
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+try:
+    from xgboost import XGBClassifier
+except ImportError as exc:
+    raise ImportError(&quot;Install xgboost in the notebook environment first; this notebook does not install packages.&quot;) from exc
+
+RANDOM_STATE=42
+TARGET=&quot;IsCanceled&quot;
+DATA_CANDIDATES=[Path(&quot;data/H2_clean.csv&quot;),Path(&quot;../data/H2_clean.csv&quot;),Path(&quot;Classification/../data/H2_clean.csv&quot;),Path.home()/&quot;Downloads&quot;/&quot;H2_clean.csv&quot;]
+DATA_PATH=next((p for p in DATA_CANDIDATES if p.exists()),DATA_CANDIDATES[0])
+if not DATA_PATH.exists():
+    raise FileNotFoundError(f&quot;Set DATA_PATH to H2_clean.csv. Tried: {DATA_CANDIDATES}&quot;)
+df=pd.read_csv(DATA_PATH)
+if TARGET not in df:
+    raise KeyError(f&quot;Missing target {TARGET}&quot;)
+df=df.loc[df[TARGET].notna()].copy()
+labels=set(pd.to_numeric(df[TARGET],errors=&quot;coerce&quot;).dropna().unique())
+if labels!={0,1}:
+    raise ValueError(f&quot;Expected both binary labels 0 and 1, found {labels}&quot;)
+df[TARGET]=pd.to_numeric(df[TARGET]).astype(&quot;int8&quot;)
+print(&quot;Dataset:&quot;,DATA_PATH.resolve(),&quot;shape:&quot;,df.shape,&quot;duplicate rows:&quot;,int(df.duplicated().sum()))
+display(df.head())
+display(df[TARGET].value_counts().rename(index={0:&quot;Not canceled&quot;,1:&quot;Canceled&quot;}).to_frame(&quot;Rows&quot;).assign(Share=lambda x:x.Rows/len(df)).round(4))</pre></div><div class='cell md'><div class='tag'>Markdown Cell 3</div><pre>**Interpretation.** The target must contain both classes. The target balance is descriptive; holdout test labels remain reserved for final evaluation.</pre></div><div class='cell md'><div class='tag'>Markdown Cell 4</div><pre>## 2. H2 schema and feature mapping
+
+Document the common H2 source columns and engineered columns. Any column not in this mapping is explicitly flagged for data-dictionary review.</pre></div><div class='cell'><div class='tag'>Code Cell 5</div><pre>FEATURE_DOCS={
+&quot;Hotel&quot;:(&quot;Hotel property type&quot;,&quot;Booking context; verify timing&quot;),&quot;IsCanceled&quot;:(&quot;Cancellation outcome&quot;,&quot;Target only&quot;),
+&quot;LeadTime&quot;:(&quot;Days from booking to arrival&quot;,&quot;Known at booking if based on creation timestamp&quot;),
+&quot;ArrivalDateYear&quot;:(&quot;Arrival year&quot;,&quot;Known at booking&quot;),&quot;ArrivalDateMonth&quot;:(&quot;Arrival month&quot;,&quot;Known at booking&quot;),
+&quot;ArrivalDateWeekNumber&quot;:(&quot;Arrival week number&quot;,&quot;Known at booking&quot;),&quot;ArrivalDateDayOfMonth&quot;:(&quot;Arrival day&quot;,&quot;Known at booking&quot;),
+&quot;StaysInWeekendNights&quot;:(&quot;Weekend nights booked&quot;,&quot;Booking-time feature&quot;),&quot;StaysInWeekNights&quot;:(&quot;Weekday nights booked&quot;,&quot;Booking-time feature&quot;),
+&quot;Adults&quot;:(&quot;Adult guest count&quot;,&quot;Booking-time feature&quot;),&quot;Children&quot;:(&quot;Child guest count&quot;,&quot;Booking-time feature&quot;),&quot;Babies&quot;:(&quot;Baby guest count&quot;,&quot;Booking-time feature&quot;),
+&quot;Meal&quot;:(&quot;Meal package&quot;,&quot;Booking-time feature&quot;),&quot;Country&quot;:(&quot;Guest country&quot;,&quot;Booking-time category&quot;),
+&quot;MarketSegment&quot;:(&quot;Market segment&quot;,&quot;Booking-time category&quot;),&quot;DistributionChannel&quot;:(&quot;Distribution channel&quot;,&quot;Booking-time category&quot;),
+&quot;IsRepeatedGuest&quot;:(&quot;Repeat-guest flag&quot;,&quot;History known at booking&quot;),&quot;PreviousCancellations&quot;:(&quot;Prior cancellations&quot;,&quot;History known at booking&quot;),
+&quot;PreviousBookingsNotCanceled&quot;:(&quot;Prior completed bookings&quot;,&quot;History known at booking&quot;),&quot;ReservedRoomType&quot;:(&quot;Room type reserved&quot;,&quot;Booking-time feature&quot;),
+&quot;AssignedRoomType&quot;:(&quot;Room ultimately assigned&quot;,&quot;Exclude; may be after booking&quot;),&quot;BookingChanges&quot;:(&quot;Subsequent reservation changes&quot;,&quot;Exclude; post-booking&quot;),
+&quot;DepositType&quot;:(&quot;Deposit policy&quot;,&quot;Booking-time feature&quot;),&quot;Agent&quot;:(&quot;Agent identifier&quot;,&quot;Exclude provisionally; high-cardinality ID&quot;),
+&quot;Company&quot;:(&quot;Company identifier&quot;,&quot;Exclude provisionally; high-cardinality ID&quot;),&quot;DaysInWaitingList&quot;:(&quot;Waiting-list duration&quot;,&quot;Exclude; post-booking&quot;),
+&quot;CustomerType&quot;:(&quot;Customer classification&quot;,&quot;Verify timing&quot;),&quot;ADR&quot;:(&quot;Average daily rate&quot;,&quot;Sensitivity only; timing unverified&quot;),
+&quot;RequiredCarParkingSpaces&quot;:(&quot;Parking spaces requested/required&quot;,&quot;Exclude per supplied audit&quot;),&quot;TotalOfSpecialRequests&quot;:(&quot;Special-request count&quot;,&quot;Verify recorded at creation&quot;),
+&quot;ReservationStatus&quot;:(&quot;Final reservation status&quot;,&quot;Exclude; direct outcome leakage&quot;),&quot;ReservationStatusDate&quot;:(&quot;Final status date&quot;,&quot;Exclude; direct outcome leakage&quot;),
+&quot;total_nights&quot;:(&quot;Weekend plus weekday nights&quot;,&quot;Derived duplicate; omit after verification&quot;),
+&quot;total_guests&quot;:(&quot;Adults plus children plus babies&quot;,&quot;Derived party size; retain&quot;),
+&quot;has_children&quot;:(&quot;Children greater than zero&quot;,&quot;Derived duplicate; omit&quot;),
+&quot;has_agent&quot;:(&quot;Agent ID present&quot;,&quot;Derived ID flag; omit with Agent&quot;),
+&quot;has_company&quot;:(&quot;Company ID present&quot;,&quot;Derived ID flag; omit with Company&quot;),
+}
+schema=[]
+for col in df:
+    meaning,decision=FEATURE_DOCS.get(col,(&quot;Not in common H2 schema; inspect data dictionary&quot;,&quot;Review before use&quot;))
+    schema.append({&quot;Column&quot;:col,&quot;Meaning&quot;:meaning,&quot;Initial decision&quot;:decision})
+schema_table=pd.DataFrame(schema)
+display(schema_table)
+print(&quot;Undocumented columns:&quot;,schema_table.loc[schema_table.Meaning.str.startswith(&quot;Not in&quot;),&quot;Column&quot;].tolist())</pre></div><div class='cell md'><div class='tag'>Markdown Cell 6</div><pre>**Interpretation.** Confirm that every actual loaded field is documented and available at the declared prediction point. Unknown fields should not silently enter a production feature set.</pre></div><div class='cell md'><div class='tag'>Markdown Cell 7</div><pre>## 3. Feature engineering and stratified split
+
+Create transparent derived fields without learning dataset statistics, then make the required 70/10/20 stratified split with seed 42. Splitting precedes imputation, scaling, encoding, feature selection, and modeling.</pre></div><div class='cell'><div class='tag'>Code Cell 8</div><pre>df_features=df.copy()
+if {&quot;StaysInWeekendNights&quot;,&quot;StaysInWeekNights&quot;}.issubset(df_features):
+    df_features[&quot;total_nights&quot;]=df_features[&quot;StaysInWeekendNights&quot;].fillna(0)+df_features[&quot;StaysInWeekNights&quot;].fillna(0)
+if {&quot;Adults&quot;,&quot;Children&quot;,&quot;Babies&quot;}.issubset(df_features):
+    df_features[&quot;total_guests&quot;]=df_features[[&quot;Adults&quot;,&quot;Children&quot;,&quot;Babies&quot;]].fillna(0).sum(axis=1)
+if &quot;Children&quot; in df_features:
+    df_features[&quot;has_children&quot;]=df_features[&quot;Children&quot;].fillna(0).gt(0).astype(&quot;int8&quot;)
+if &quot;Agent&quot; in df_features and &quot;has_agent&quot; not in df_features:
+    df_features[&quot;has_agent&quot;]=df_features[&quot;Agent&quot;].notna().astype(&quot;int8&quot;)
+if &quot;Company&quot; in df_features and &quot;has_company&quot; not in df_features:
+    df_features[&quot;has_company&quot;]=df_features[&quot;Company&quot;].notna().astype(&quot;int8&quot;)
+X_all=df_features.drop(columns=TARGET)
+y_all=df_features[TARGET]
+X_train_val,X_test,y_train_val,y_test=train_test_split(X_all,y_all,test_size=.20,random_state=RANDOM_STATE,stratify=y_all)
+X_train,X_val,y_train,y_val=train_test_split(X_train_val,y_train_val,test_size=.125,random_state=RANDOM_STATE,stratify=y_train_val)
+del X_train_val,y_train_val
+display(pd.DataFrame({&quot;Rows&quot;:[len(y_train),len(y_val)],&quot;Cancellation rate&quot;:[y_train.mean(),y_val.mean()]},index=[&quot;Train&quot;,&quot;Validation&quot;]).round(4))
+assert set(X_train.index).isdisjoint(X_val.index)
+assert set(X_train.index).isdisjoint(X_test.index)
+assert set(X_val.index).isdisjoint(X_test.index)</pre></div><div class='cell md'><div class='tag'>Markdown Cell 9</div><pre>**Interpretation.** The resulting proportions are 70% train, 10% validation, 20% test. Test rows are held aside and not summarized. total_guests is a compact party-size feature; total_nights and has_children are retained temporarily for training-only redundancy verification.</pre></div><div class='cell md'><div class='tag'>Markdown Cell 10</div><pre>## 4. Leakage and redundancy audit on training rows
+
+The parking pattern and deterministic engineered-feature relationships are checked using training rows only. An extreme rate is a warning to investigate provenance, not automatic proof of leakage.</pre></div><div class='cell'><div class='tag'>Code Cell 11</div><pre>POST_BOOKING=[&quot;ReservationStatus&quot;,&quot;ReservationStatusDate&quot;,&quot;AssignedRoomType&quot;,&quot;BookingChanges&quot;,&quot;DaysInWaitingList&quot;,&quot;RequiredCarParkingSpaces&quot;]
+UNCERTAIN_IDS=[&quot;Agent&quot;,&quot;Company&quot;,&quot;has_agent&quot;,&quot;has_company&quot;]
+REDUNDANT=[&quot;total_nights&quot;,&quot;has_children&quot;]
+if &quot;RequiredCarParkingSpaces&quot; in X_train:
+    parking=(pd.concat([X_train[&quot;RequiredCarParkingSpaces&quot;].rename(&quot;Spaces&quot;),y_train.rename(TARGET)],axis=1)
+             .groupby(&quot;Spaces&quot;,dropna=False)[TARGET].agg(Rows=&quot;size&quot;,Cancellations=&quot;sum&quot;,Cancellation_Rate=&quot;mean&quot;))
+    print(&quot;Training-only cancellation rate by parking spaces&quot;)
+    display(parking)
+    positive=X_train[&quot;RequiredCarParkingSpaces&quot;].fillna(0).gt(0)
+    if positive.any():
+        print(&quot;Rate when spaces &gt; 0:&quot;,float(y_train.loc[positive].mean()))
+redundancy=[]
+if {&quot;StaysInWeekendNights&quot;,&quot;StaysInWeekNights&quot;,&quot;total_nights&quot;}.issubset(X_train):
+    expected=X_train[&quot;StaysInWeekendNights&quot;].fillna(0)+X_train[&quot;StaysInWeekNights&quot;].fillna(0)
+    redundancy.append({&quot;Feature&quot;:&quot;total_nights&quot;,&quot;Mapping&quot;:&quot;weekend nights + weekday nights&quot;,&quot;Correlation&quot;:X_train[&quot;total_nights&quot;].corr(expected),&quot;Exact match&quot;:bool(np.allclose(X_train[&quot;total_nights&quot;].fillna(-1),expected.fillna(-1)))})
+if {&quot;Children&quot;,&quot;has_children&quot;}.issubset(X_train):
+    expected=X_train[&quot;Children&quot;].fillna(0).gt(0).astype(int)
+    redundancy.append({&quot;Feature&quot;:&quot;has_children&quot;,&quot;Mapping&quot;:&quot;Children &gt; 0&quot;,&quot;Correlation&quot;:X_train[&quot;has_children&quot;].corr(expected),&quot;Exact match&quot;:bool((X_train[&quot;has_children&quot;].astype(int).to_numpy()==expected.to_numpy()).all())})
+display(pd.DataFrame(redundancy))</pre></div><div class='cell md'><div class='tag'>Markdown Cell 12</div><pre>**Interpretation.** RequiredCarParkingSpaces is excluded per the brief; the training-only rate checks the reported zero-cancellation subgroup. total_nights and has_children are omitted after their deterministic source mappings are verified.</pre></div><div class='cell md'><div class='tag'>Markdown Cell 13</div><pre>## 5. Primary feature schema and leakage demonstration
+
+The primary model excludes outcome/post-booking fields, RequiredCarParkingSpaces, uncertain IDs and flags, deterministic duplicates, and ADR. ADR is evaluated in a separate sensitivity. A controlled leakage comparison uses only train and validation, never the holdout test.</pre></div><div class='cell'><div class='tag'>Code Cell 14</div><pre>DROP_PRIMARY=POST_BOOKING+UNCERTAIN_IDS+REDUNDANT+[&quot;ADR&quot;]
+primary_cols=[c for c in df_features if c not in DROP_PRIMARY and c!=TARGET]
+adr_cols=[c for c in df_features if c not in POST_BOOKING+UNCERTAIN_IDS+REDUNDANT and c!=TARGET]
+X_train_primary=df_features.loc[X_train.index,primary_cols]
+X_val_primary=df_features.loc[X_val.index,primary_cols]
+X_train_adr=df_features.loc[X_train.index,adr_cols]
+X_val_adr=df_features.loc[X_val.index,adr_cols]
+audit=[]
+for c in df_features.columns:
+    if c==TARGET: reason=&quot;Target only&quot;
+    elif c in POST_BOOKING: reason=&quot;Exclude: post-booking/outcome&quot;
+    elif c in UNCERTAIN_IDS: reason=&quot;Exclude: high-cardinality ID or derived presence flag&quot;
+    elif c in REDUNDANT: reason=&quot;Exclude: deterministic duplicate verified above&quot;
+    elif c==&quot;ADR&quot;: reason=&quot;Sensitivity only; availability at prediction time unverified&quot;
+    elif c==&quot;total_guests&quot;: reason=&quot;Keep: compact party-size feature&quot;
+    else: reason=&quot;Keep provisionally; verify capture time&quot;
+    audit.append({&quot;Feature&quot;:c,&quot;Decision&quot;:reason})
+display(pd.DataFrame(audit))
+print(&quot;Primary predictors:&quot;,len(primary_cols),&quot;| with ADR:&quot;,len(adr_cols))
+
+def make_preprocessor(Xref):
+    nums=Xref.select_dtypes(include=np.number).columns.tolist()
+    cats=Xref.select_dtypes(exclude=np.number).columns.tolist()
+    numeric=Pipeline([(&quot;imputer&quot;,SimpleImputer(strategy=&quot;median&quot;)),(&quot;scaler&quot;,StandardScaler())])
+    try:
+        encoder=OneHotEncoder(handle_unknown=&quot;ignore&quot;,sparse_output=False)
+    except TypeError:
+        encoder=OneHotEncoder(handle_unknown=&quot;ignore&quot;,sparse=False)
+    categorical=Pipeline([(&quot;imputer&quot;,SimpleImputer(strategy=&quot;most_frequent&quot;)),(&quot;encoder&quot;,encoder)])
+    return ColumnTransformer([(&quot;numeric&quot;,numeric,nums),(&quot;categorical&quot;,categorical,cats)],remainder=&quot;drop&quot;)
+def make_pipeline(estimator,Xref,extra=None,scale_all=False):
+    steps=[(&quot;preprocessor&quot;,make_preprocessor(Xref))]
+    if extra: steps.extend(extra)
+    if scale_all: steps.append((&quot;all_feature_scaler&quot;,StandardScaler()))
+    steps.append((&quot;model&quot;,estimator))
+    return Pipeline(steps)
+def fit_timed(estimator,Xdata,ydata):
+    fitted=clone(estimator)
+    start=time.perf_counter()
+    fitted.fit(Xdata,ydata)
+    return fitted,time.perf_counter()-start
+def metric_record(ytrue,prob,threshold=.5):
+    pred=(np.asarray(prob)&gt;=threshold).astype(int)
+    return {&quot;Accuracy&quot;:accuracy_score(ytrue,pred),&quot;Precision&quot;:precision_score(ytrue,pred,zero_division=0),
+            &quot;Recall&quot;:recall_score(ytrue,pred,zero_division=0),&quot;F1&quot;:f1_score(ytrue,pred,zero_division=0),
+            &quot;ROC-AUC&quot;:roc_auc_score(ytrue,prob),&quot;PR-AUC&quot;:average_precision_score(ytrue,prob),
+            &quot;Confusion Matrix&quot;:str(confusion_matrix(ytrue,pred,labels=[0,1]).tolist())}
+def cv_record(name,estimator,Xdata,ydata,cv):
+    start=time.perf_counter()
+    prob=cross_val_predict(clone(estimator),Xdata,ydata,cv=cv,method=&quot;predict_proba&quot;,n_jobs=1)[:,1]
+    return {&quot;Model&quot;:name,&quot;Evaluation&quot;:&quot;CV OOF&quot;,&quot;Threshold&quot;:.5,&quot;Training Time (seconds)&quot;:time.perf_counter()-start,**metric_record(ydata,prob)},prob
+def eval_record(name,evaluation,prob,ytrue,seconds,threshold=.5):
+    return {&quot;Model&quot;:name,&quot;Evaluation&quot;:evaluation,&quot;Threshold&quot;:threshold,&quot;Training Time (seconds)&quot;:seconds,**metric_record(ytrue,prob,threshold)}
+
+leak_cols=[c for c in POST_BOOKING if c in X_train]
+if leak_cols:
+    leak_train,leak_val=X_train[leak_cols],X_val[leak_cols]
+    leak_pipe=make_pipeline(RandomForestClassifier(n_estimators=200,random_state=RANDOM_STATE,n_jobs=1),leak_train,[(&quot;variance&quot;,VarianceThreshold(0.0))])
+    realistic=make_pipeline(RandomForestClassifier(n_estimators=200,random_state=RANDOM_STATE,n_jobs=1),X_train_primary,[(&quot;variance&quot;,VarianceThreshold(0.0))])
+    leak_fit,leak_time=fit_timed(leak_pipe,leak_train,y_train)
+    valid_fit,valid_time=fit_timed(realistic,X_train_primary,y_train)
+    display(pd.DataFrame([
+        eval_record(&quot;Leakage-only diagnostic&quot;,&quot;Validation&quot;,leak_fit.predict_proba(leak_val)[:,1],y_val,leak_time),
+        eval_record(&quot;Booking-time baseline&quot;,&quot;Validation&quot;,valid_fit.predict_proba(X_val_primary)[:,1],y_val,valid_time),
+    ]))
+else:
+    print(&quot;No configured leakage fields found; demonstration skipped.&quot;)</pre></div><div class='cell md'><div class='tag'>Markdown Cell 15</div><pre>**Interpretation.** Leakage-only performance is intentionally invalid and demonstrates how final status and post-booking signals inflate apparent quality. High scores do not justify deployment; low scores do not make unavailable fields safe.</pre></div><div class='cell md'><div class='tag'>Markdown Cell 16</div><pre>## 6. Baseline model families
+
+Compare the four required model families with consistent preprocessing. MLP uses a second scaler on all encoded inputs, ReLU, L2 alpha, mini-batches, adaptive learning rate, and internal early stopping. All preprocessing is learned within each CV fold.</pre></div><div class='cell'><div class='tag'>Code Cell 17</div><pre>CV=StratifiedKFold(n_splits=5,shuffle=True,random_state=RANDOM_STATE)
+SCORING={&quot;accuracy&quot;:&quot;accuracy&quot;,&quot;precision&quot;:&quot;precision&quot;,&quot;recall&quot;:&quot;recall&quot;,&quot;f1&quot;:&quot;f1&quot;,&quot;roc_auc&quot;:&quot;roc_auc&quot;,&quot;pr_auc&quot;:&quot;average_precision&quot;}
+base={
+&quot;LogisticRegression&quot;:make_pipeline(LogisticRegression(C=1,penalty=&quot;l2&quot;,solver=&quot;saga&quot;,max_iter=3000,random_state=RANDOM_STATE),X_train_primary,[(&quot;variance&quot;,VarianceThreshold(0.0))]),
+&quot;RandomForest&quot;:make_pipeline(RandomForestClassifier(n_estimators=250,min_samples_leaf=2,random_state=RANDOM_STATE,n_jobs=1),X_train_primary,[(&quot;variance&quot;,VarianceThreshold(0.0))]),
+&quot;XGBoost&quot;:make_pipeline(XGBClassifier(n_estimators=250,max_depth=4,learning_rate=.05,subsample=.9,colsample_bytree=.9,objective=&quot;binary:logistic&quot;,eval_metric=&quot;logloss&quot;,tree_method=&quot;hist&quot;,random_state=RANDOM_STATE,n_jobs=1),X_train_primary,[(&quot;variance&quot;,VarianceThreshold(0.0))]),
+&quot;MLP&quot;:make_pipeline(MLPClassifier(hidden_layer_sizes=(64,),activation=&quot;relu&quot;,alpha=.001,batch_size=128,learning_rate_init=.001,learning_rate=&quot;adaptive&quot;,early_stopping=True,validation_fraction=.1,max_iter=300,random_state=RANDOM_STATE),X_train_primary,[(&quot;variance&quot;,VarianceThreshold(0.0))],True),
+}
+baseline_fitted={}
+base_cv=[]; base_val=[]; base_cv_prob={}
+for name,est in base.items():
+    row,prob=cv_record(&quot;Baseline &quot;+name,est,X_train_primary,y_train,CV)
+    base_cv.append(row); base_cv_prob[name]=prob
+    fitted,seconds=fit_timed(est,X_train_primary,y_train)
+    baseline_fitted[name]=fitted
+    base_val.append(eval_record(&quot;Baseline &quot;+name,&quot;Validation&quot;,fitted.predict_proba(X_val_primary)[:,1],y_val,seconds))
+baseline_cv=pd.DataFrame(base_cv); baseline_validation=pd.DataFrame(base_val)
+display(baseline_cv.round(4))
+display(baseline_validation.round(4))</pre></div><div class='cell md'><div class='tag'>Markdown Cell 18</div><pre>**Interpretation.** CV OOF and validation results use threshold 0.50 here. MLPÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢s internal early-stopping split is drawn only from the training fold; validation and test rows are not passed to MLP fitting.</pre></div><div class='cell md'><div class='tag'>Markdown Cell 19</div><pre>## 7. Randomized hyperparameter search
+
+Tune every required family with RandomizedSearchCV, five-fold stratified CV, seed 42, and F1 as the refit objective. MLP varies hidden-layer capacity, alpha, batch size, learning-rate initialization and schedule; ReLU and early stopping remain fixed.</pre></div><div class='cell'><div class='tag'>Code Cell 20</div><pre>N_ITER=8
+PARAMS={
+&quot;LogisticRegression&quot;:{&quot;model__C&quot;:[.03,.1,.3,1,3,10],&quot;model__penalty&quot;:[&quot;l1&quot;,&quot;l2&quot;],&quot;model__class_weight&quot;:[None,&quot;balanced&quot;]},
+&quot;RandomForest&quot;:{&quot;model__n_estimators&quot;:[200,350,500],&quot;model__max_depth&quot;:[None,12,20,30],&quot;model__min_samples_split&quot;:[2,5,10],&quot;model__min_samples_leaf&quot;:[1,2,5],&quot;model__max_features&quot;:[&quot;sqrt&quot;,.5],&quot;model__class_weight&quot;:[None,&quot;balanced&quot;,&quot;balanced_subsample&quot;]},
+&quot;XGBoost&quot;:{&quot;model__n_estimators&quot;:[150,250,400],&quot;model__max_depth&quot;:[2,3,4,5],&quot;model__learning_rate&quot;:[.02,.05,.1],&quot;model__min_child_weight&quot;:[1,3,5],&quot;model__subsample&quot;:[.75,.9,1.0],&quot;model__colsample_bytree&quot;:[.75,.9,1.0],&quot;model__reg_lambda&quot;:[1,5,10],&quot;model__scale_pos_weight&quot;:[1.0,1.5,2.3]},
+&quot;MLP&quot;:{&quot;model__hidden_layer_sizes&quot;:[(64,),(128,),(64,32),(128,64)],&quot;model__alpha&quot;:[.0001,.001,.01,.1],&quot;model__batch_size&quot;:[64,128,256],&quot;model__learning_rate_init&quot;:[.0005,.001,.005],&quot;model__learning_rate&quot;:[&quot;constant&quot;,&quot;adaptive&quot;]},
+}
+searches={}; tuned={}; tune_time={}; tune_cv=[]; tune_val=[]; tune_cv_prob={}
+for name,est in base.items():
+    search=RandomizedSearchCV(est,PARAMS[name],n_iter=N_ITER,scoring=SCORING,refit=&quot;f1&quot;,cv=CV,random_state=RANDOM_STATE,n_jobs=1,return_train_score=True,error_score=&quot;raise&quot;)
+    start=time.perf_counter(); search.fit(X_train_primary,y_train); tune_time[name]=time.perf_counter()-start
+    searches[name]=search; tuned[name]=search.best_estimator_
+    row,prob=cv_record(&quot;Tuned &quot;+name,search.best_estimator_,X_train_primary,y_train,CV)
+    row[&quot;Training Time (seconds)&quot;]=tune_time[name]
+    tune_cv.append(row); tune_cv_prob[name]=prob
+    tune_val.append(eval_record(&quot;Tuned &quot;+name,&quot;Validation&quot;,search.best_estimator_.predict_proba(X_val_primary)[:,1],y_val,tune_time[name]))
+    print(name,&quot;best params:&quot;,search.best_params_,&quot;best CV F1:&quot;,round(search.best_score_,4))
+tuned_cv=pd.DataFrame(tune_cv); tuned_validation=pd.DataFrame(tune_val)
+display(tuned_cv.round(4)); display(tuned_validation.round(4))</pre></div><div class='cell md'><div class='tag'>Markdown Cell 21</div><pre>**Interpretation.** Search training time includes CV search and refit. Selected-parameter CV OOF metrics are descriptive and optimistic because global search selected the parameters; validation and final test remain separate. F1 is the search objective; all listed metrics are also recorded.</pre></div><div class='cell md'><div class='tag'>Markdown Cell 22</div><pre>## 8. ADR sensitivity: with versus without
+
+Compare the tuned models with ADR and without ADR on identical training and validation rows. ADR stays out of the primary model because its booking-time provenance is uncertain.</pre></div><div class='cell'><div class='tag'>Code Cell 23</div><pre>adr_rows=[]
+for name,model in tuned.items():
+    for label,Xtr,Xva in [(&quot;With ADR&quot;,X_train_adr,X_val_adr),(&quot;Without ADR&quot;,X_train_primary,X_val_primary)]:
+        replacement=make_preprocessor(Xtr)
+        variant=clone(model).set_params(preprocessor=replacement)
+        fitted,seconds=fit_timed(variant,Xtr,y_train)
+        adr_rows.append(eval_record(name+&quot; &quot;+label,&quot;Validation&quot;,fitted.predict_proba(Xva)[:,1],y_val,seconds))
+adr_table=pd.DataFrame(adr_rows)
+display(adr_table.round(4))</pre></div><div class='cell md'><div class='tag'>Markdown Cell 24</div><pre>**Interpretation.** A lift with ADR indicates model dependence only. Verify when ADR is computed before adopting it; its predictive value does not establish safe timing.</pre></div><div class='cell md'><div class='tag'>Markdown Cell 25</div><pre>## 9. Stacking ensemble and meta-learner
+
+Stack the four tuned estimators with positive-class probabilities as meta-features. Use five-fold stratified internal CV and a regularized logistic meta-estimator (C=1, max_iter=1000).</pre></div><div class='cell'><div class='tag'>Code Cell 26</div><pre>stack=StackingClassifier(
+    estimators=[(&quot;logistic&quot;,tuned[&quot;LogisticRegression&quot;]),(&quot;forest&quot;,tuned[&quot;RandomForest&quot;]),(&quot;xgboost&quot;,tuned[&quot;XGBoost&quot;]),(&quot;mlp&quot;,tuned[&quot;MLP&quot;])],
+    final_estimator=LogisticRegression(C=1.0,max_iter=1000,random_state=RANDOM_STATE),
+    stack_method=&quot;predict_proba&quot;,
+    cv=StratifiedKFold(n_splits=5,shuffle=True,random_state=RANDOM_STATE),
+    n_jobs=1,passthrough=False,
+)
+stack_cv_row,stack_cv_prob=cv_record(&quot;Stacking tuned bases&quot;,stack,X_train_primary,y_train,CV)
+stack_model,stack_seconds=fit_timed(stack,X_train_primary,y_train)
+stack_val_prob=stack_model.predict_proba(X_val_primary)[:,1]
+stack_cv=pd.DataFrame([stack_cv_row])
+stack_validation=pd.DataFrame([eval_record(&quot;Stacking tuned bases&quot;,&quot;Validation&quot;,stack_val_prob,y_val,stack_seconds)])
+display(stack_cv.round(4)); display(stack_validation.round(4))
+meta=stack_model.final_estimator_
+meta_table=pd.DataFrame({&quot;Base probability&quot;:[&quot;LogisticRegression&quot;,&quot;RandomForest&quot;,&quot;XGBoost&quot;,&quot;MLP&quot;],&quot;Coefficient&quot;:meta.coef_.ravel()})
+display(meta_table)
+meta_table.plot(x=&quot;Base probability&quot;,y=&quot;Coefficient&quot;,kind=&quot;bar&quot;,legend=False,figsize=(8,4))
+plt.axhline(0,color=&quot;black&quot;,linewidth=.8); plt.title(&quot;Stacking meta-learner coefficients&quot;); plt.tight_layout(); plt.show()</pre></div><div class='cell md'><div class='tag'>Markdown Cell 27</div><pre>**Interpretation.** Positive coefficients increase meta-model log-odds as a base cancellation probability rises; negative coefficients decrease them, conditional on other predictions. These are weights on correlated out-of-fold model outputs, not causal importance. Scikit-learn exposes the fitted logistic meta-estimator as final_estimator_.</pre></div><div class='cell md'><div class='tag'>Markdown Cell 28</div><pre>## 10. Unified CV and validation comparison
+
+Compare every baseline, tuned model, and stacking across the required metrics and confusion matrices, all at default threshold 0.50. Select the validation candidate by PR-AUC before threshold tuning.</pre></div><div class='cell'><div class='tag'>Code Cell 29</div><pre>all_cv=pd.concat([baseline_cv,tuned_cv,stack_cv],ignore_index=True)
+all_val=pd.concat([baseline_validation,tuned_validation,stack_validation],ignore_index=True)
+cols=[&quot;Evaluation&quot;,&quot;Model&quot;,&quot;Threshold&quot;,&quot;Accuracy&quot;,&quot;Precision&quot;,&quot;Recall&quot;,&quot;F1&quot;,&quot;ROC-AUC&quot;,&quot;PR-AUC&quot;,&quot;Training Time (seconds)&quot;,&quot;Confusion Matrix&quot;]
+display(all_cv[cols].round(4)); display(all_val[cols].round(4))
+fitted_models={**{&quot;Baseline &quot;+k:v for k,v in baseline_fitted.items()},**{&quot;Tuned &quot;+k:v for k,v in tuned.items()},&quot;Stacking tuned bases&quot;:stack_model}
+val_prob={name:model.predict_proba(X_val_primary)[:,1] for name,model in fitted_models.items()}
+winner=max(val_prob,key=lambda name:average_precision_score(y_val,val_prob[name]))
+final_pipeline=fitted_models[winner]
+print(&quot;Selected by validation PR-AUC:&quot;,winner)</pre></div><div class='cell md'><div class='tag'>Markdown Cell 30</div><pre>**Interpretation.** Validation comparison can overfit after many candidates. Do not change features or models based on test output. The final untouched test is the final estimate.</pre></div><div class='cell md'><div class='tag'>Markdown Cell 31</div><pre>## 11. Threshold optimization and validation error review
+
+Sweep 0.10ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Å“0.90 on validation only, choose maximum F1, and lock the threshold. Show the precision/recall/F1 curve and validation confusion matrices at both 0.50 and the selected threshold.</pre></div><div class='cell'><div class='tag'>Code Cell 32</div><pre>from sklearn.metrics import precision_recall_curve
+probability=val_prob[winner]
+threshold_rows=[]
+for threshold in np.round(np.arange(.10,.901,.01),2):
+    pred=(probability&gt;=threshold).astype(int)
+    threshold_rows.append({&quot;Threshold&quot;:threshold,&quot;Precision&quot;:precision_score(y_val,pred,zero_division=0),&quot;Recall&quot;:recall_score(y_val,pred,zero_division=0),&quot;F1&quot;:f1_score(y_val,pred,zero_division=0)})
+threshold_table=pd.DataFrame(threshold_rows)
+best_threshold=float(threshold_table.loc[threshold_table.F1.idxmax(),&quot;Threshold&quot;])
+display(threshold_table.iloc[::5].round(4))
+threshold_table.plot(x=&quot;Threshold&quot;,y=[&quot;Precision&quot;,&quot;Recall&quot;,&quot;F1&quot;],figsize=(10,5))
+plt.axvline(best_threshold,color=&quot;black&quot;,linestyle=&quot;--&quot;,label=f&quot;Selected {best_threshold:.2f}&quot;)
+plt.legend(); plt.title(&quot;Validation threshold trade-off&quot;); plt.tight_layout(); plt.show()
+val_default=(probability&gt;=.5).astype(int); val_locked=(probability&gt;=best_threshold).astype(int)
+display(pd.DataFrame([
+{&quot;Threshold&quot;:&quot;0.50&quot;,&quot;Confusion Matrix [[TN, FP], [FN, TP]]&quot;:str(confusion_matrix(y_val,val_default,labels=[0,1]).tolist())},
+{&quot;Threshold&quot;:f&quot;{best_threshold:.2f}&quot;,&quot;Confusion Matrix [[TN, FP], [FN, TP]]&quot;:str(confusion_matrix(y_val,val_locked,labels=[0,1]).tolist())},
+]))
+errors=X_val_primary.copy(); errors[&quot;Actual&quot;]=y_val; errors[&quot;Probability&quot;]=probability; errors[&quot;Predicted&quot;]=val_locked
+context=[c for c in [&quot;LeadTime&quot;,&quot;ArrivalDateMonth&quot;,&quot;MarketSegment&quot;,&quot;DistributionChannel&quot;,&quot;DepositType&quot;,&quot;CustomerType&quot;,&quot;Country&quot;,&quot;total_guests&quot;,&quot;PreviousCancellations&quot;,&quot;PreviousBookingsNotCanceled&quot;,&quot;TotalOfSpecialRequests&quot;] if c in errors]
+print(&quot;False positives: predicted cancellation, actually not canceled&quot;)
+display(errors[(errors.Actual==0)&amp;(errors.Predicted==1)].sort_values(&quot;Probability&quot;,ascending=False).head(10)[context+[&quot;Actual&quot;,&quot;Probability&quot;]])
+print(&quot;False negatives: predicted no cancellation, actually canceled&quot;)
+display(errors[(errors.Actual==1)&amp;(errors.Predicted==0)].sort_values(&quot;Probability&quot;).head(10)[context+[&quot;Actual&quot;,&quot;Probability&quot;]])</pre></div><div class='cell md'><div class='tag'>Markdown Cell 33</div><pre>**Interpretation.** A false positive may be a booking with a long lead time or deposit and market-segment pattern associated with cancellations in training, although the guest ultimately kept the booking. A false negative may be a short-notice cancellation or a cancellation with little prior-risk history. These are hypotheses to check against booking timestamps, deposit rules, and modification logs, not explanations established by the model.</pre></div><div class='cell md'><div class='tag'>Markdown Cell 34</div><pre>## 12. PCA and LDA experiments
+
+Compare LogisticRegression and RandomForest on original encoded features, PCA features, and LDA features. All scaling, variance selection, PCA, and supervised LDA fit inside each CV fold. For binary classification, LDA has at most one discriminant component.</pre></div><div class='cell'><div class='tag'>Code Cell 35</div><pre>dimension_rows=[]; dimension_fits={}
+for model_name,est in [
+(&quot;LogisticRegression&quot;,LogisticRegression(C=1,solver=&quot;saga&quot;,max_iter=3000,random_state=RANDOM_STATE)),
+(&quot;RandomForest&quot;,RandomForestClassifier(n_estimators=250,min_samples_leaf=2,random_state=RANDOM_STATE,n_jobs=1)),
+]:
+    for representation,reduction in [
+    (&quot;Original&quot;,[]),
+    (&quot;PCA&quot;,[(&quot;scaled_encoded&quot;,StandardScaler()),(&quot;pca&quot;,PCA(n_components=.95,svd_solver=&quot;full&quot;))]),
+    (&quot;LDA&quot;,[(&quot;scaled_encoded&quot;,StandardScaler()),(&quot;lda&quot;,LinearDiscriminantAnalysis(n_components=1))]),
+    ]:
+        pipe=make_pipeline(clone(est),X_train_primary,[(&quot;variance&quot;,VarianceThreshold(0.0))]+reduction)
+        cv_scores=cross_validate(pipe,X_train_primary,y_train,cv=CV,scoring=SCORING,n_jobs=1,error_score=&quot;raise&quot;)
+        fitted,seconds=fit_timed(pipe,X_train_primary,y_train); dimension_fits[(model_name,representation)]=fitted
+        p=fitted.predict_proba(X_val_primary)[:,1]; pred=(p&gt;=.5).astype(int)
+        dimension_rows.append({&quot;Classifier&quot;:model_name,&quot;Representation&quot;:representation,
+        &quot;CV Accuracy&quot;:cv_scores[&quot;test_accuracy&quot;].mean(),&quot;CV Precision&quot;:cv_scores[&quot;test_precision&quot;].mean(),
+        &quot;CV Recall&quot;:cv_scores[&quot;test_recall&quot;].mean(),&quot;CV F1&quot;:cv_scores[&quot;test_f1&quot;].mean(),
+        &quot;CV ROC-AUC&quot;:cv_scores[&quot;test_roc_auc&quot;].mean(),&quot;CV PR-AUC&quot;:cv_scores[&quot;test_pr_auc&quot;].mean(),
+        &quot;Validation Accuracy&quot;:accuracy_score(y_val,pred),&quot;Validation Precision&quot;:precision_score(y_val,pred,zero_division=0),
+        &quot;Validation Recall&quot;:recall_score(y_val,pred,zero_division=0),&quot;Validation F1&quot;:f1_score(y_val,pred,zero_division=0),
+        &quot;Validation ROC-AUC&quot;:roc_auc_score(y_val,p),&quot;Validation PR-AUC&quot;:average_precision_score(y_val,p),
+        &quot;Training Time (seconds)&quot;:seconds,&quot;Confusion Matrix&quot;:str(confusion_matrix(y_val,pred,labels=[0,1]).tolist())})
+dimension_table=pd.DataFrame(dimension_rows); display(dimension_table.round(4))
+pca=dimension_fits[(&quot;LogisticRegression&quot;,&quot;PCA&quot;)].named_steps[&quot;pca&quot;]
+cumulative=np.cumsum(pca.explained_variance_ratio_)
+print(&quot;Encoded features:&quot;,pca.n_features_in_,&quot;| components:&quot;,pca.n_components_,&quot;| variance:&quot;,float(cumulative[-1]))
+plt.plot(np.arange(1,len(cumulative)+1),cumulative); plt.axhline(.95,color=&quot;red&quot;,linestyle=&quot;--&quot;)
+plt.xlabel(&quot;Components&quot;); plt.ylabel(&quot;Cumulative explained variance&quot;); plt.title(&quot;PCA fitted on training rows&quot;); plt.tight_layout(); plt.show()
+lda=dimension_fits[(&quot;LogisticRegression&quot;,&quot;LDA&quot;)].named_steps[&quot;lda&quot;]
+print(&quot;LDA components:&quot;,lda.scalings_.shape[1])</pre></div><div class='cell md'><div class='tag'>Markdown Cell 36</div><pre>**Interpretation.** PCA preserves high-variance directions, not necessarily cancellation signal. LDA is supervised and fitted only on training folds. Compare both CV and validation metrics and runtime against original features; neither method is assumed to improve the model.</pre></div><div class='cell md'><div class='tag'>Markdown Cell 37</div><pre>## 13. Supplementary temporal robustness check
+
+Keep the stratified split as the required primary protocol. Within X_train only, fit on earlier arrival periods and validate on later arrivals; do not use X_val or test for this temporal diagnostic.</pre></div><div class='cell'><div class='tag'>Code Cell 38</div><pre>date_parts={&quot;ArrivalDateYear&quot;,&quot;ArrivalDateMonth&quot;,&quot;ArrivalDateDayOfMonth&quot;}
+if date_parts.issubset(df.columns):
+    mon=pd.to_numeric(df[&quot;ArrivalDateMonth&quot;],errors=&quot;coerce&quot;)
+    names=df[&quot;ArrivalDateMonth&quot;].astype(&quot;string&quot;).str.strip().str.lower()
+    lookup={calendar.month_name[i].lower():i for i in range(1,13)}
+    lookup.update({calendar.month_abbr[i].lower():i for i in range(1,13)})
+    mon=mon.fillna(names.map(lookup))
+    dates=pd.to_datetime(pd.DataFrame({&quot;year&quot;:pd.to_numeric(df.ArrivalDateYear,errors=&quot;coerce&quot;),&quot;month&quot;:mon,&quot;day&quot;:pd.to_numeric(df.ArrivalDateDayOfMonth,errors=&quot;coerce&quot;)},index=df.index),errors=&quot;coerce&quot;).loc[X_train_primary.index]
+    if dates.isna().any():
+        print(&quot;Temporal check skipped: incomplete arrival dates.&quot;)
+    else:
+        ordered=dates.sort_values(kind=&quot;mergesort&quot;).index; cutoff=int(.8*len(ordered))
+        early,later=ordered[:cutoff],ordered[cutoff:]
+        temporal_model,seconds=fit_timed(tuned[&quot;LogisticRegression&quot;],X_train_primary.loc[early],y_train.loc[early])
+        temporal_probability=temporal_model.predict_proba(X_train_primary.loc[later])[:,1]
+        display(pd.DataFrame([{&quot;Check&quot;:&quot;Earlier arrivals to later training arrivals&quot;,&quot;Rows&quot;:len(later),&quot;Training Time (seconds)&quot;:seconds,**metric_record(y_train.loc[later],temporal_probability)}]).round(4))
+else:
+    print(&quot;Temporal check skipped: arrival date fields incomplete.&quot;)</pre></div><div class='cell md'><div class='tag'>Markdown Cell 39</div><pre>**Interpretation.** Temporal drift can be hidden by shuffled CV. Arrival date is a proxy; a booking-created timestamp is preferable if available.</pre></div><div class='cell md'><div class='tag'>Markdown Cell 40</div><pre>## 14. Final holdout test evaluation
+
+Only now materialize and evaluate X_test and y_test. Compare all baseline, tuned, and stacking models. All models use 0.50 except the validation-selected winner, which uses the locked threshold.</pre></div><div class='cell'><div class='tag'>Code Cell 41</div><pre>X_test_primary=df_features.loc[X_test.index,primary_cols].copy()
+training_times=dict(zip(all_val[&quot;Model&quot;],all_val[&quot;Training Time (seconds)&quot;])); test_rows=[]; test_probabilities={}
+for name,model in fitted_models.items():
+    p=model.predict_proba(X_test_primary)[:,1]; test_probabilities[name]=p
+    threshold=best_threshold if name==winner else .5
+    test_rows.append({&quot;Model&quot;:name,&quot;Evaluation&quot;:&quot;Final Test&quot;,&quot;Threshold&quot;:threshold,&quot;Training Time (seconds)&quot;:training_times[name],**metric_record(y_test,p,threshold)})
+test_table=pd.DataFrame(test_rows)
+display(test_table[[&quot;Evaluation&quot;,&quot;Model&quot;,&quot;Threshold&quot;,&quot;Accuracy&quot;,&quot;Precision&quot;,&quot;Recall&quot;,&quot;F1&quot;,&quot;ROC-AUC&quot;,&quot;PR-AUC&quot;,&quot;Training Time (seconds)&quot;,&quot;Confusion Matrix&quot;]].round(4))
+p=test_probabilities[winner]
+display(pd.DataFrame([
+{&quot;Threshold&quot;:&quot;0.50&quot;,&quot;Confusion Matrix [[TN, FP], [FN, TP]]&quot;:str(confusion_matrix(y_test,(p&gt;=.5).astype(int),labels=[0,1]).tolist())},
+{&quot;Threshold&quot;:f&quot;{best_threshold:.2f}&quot;,&quot;Confusion Matrix [[TN, FP], [FN, TP]]&quot;:str(confusion_matrix(y_test,(p&gt;=best_threshold).astype(int),labels=[0,1]).tolist())},
+]))
+print(&quot;Selected:&quot;,winner,&quot;| locked validation threshold:&quot;,best_threshold)
+print(classification_report(y_test,(p&gt;=best_threshold).astype(int),labels=[0,1],target_names=[&quot;Not canceled&quot;,&quot;Canceled&quot;],zero_division=0))
+ConfusionMatrixDisplay.from_predictions(y_test,(p&gt;=best_threshold).astype(int),labels=[0,1],display_labels=[&quot;Not canceled&quot;,&quot;Canceled&quot;],cmap=&quot;Blues&quot;,values_format=&quot;d&quot;)
+plt.title(&quot;Final holdout confusion matrix&quot;); plt.tight_layout(); plt.show()</pre></div><div class='cell md'><div class='tag'>Markdown Cell 42</div><pre>**Interpretation.** Test metrics are the final holdout estimate. If you use them to choose features or models, this set becomes part of development and a new untouched test period is needed. Validation threshold remains locked.</pre></div><div class='cell md'><div class='tag'>Markdown Cell 43</div><pre>## 15. Serialize without overwriting and verify reload
+
+Save the selected fitted pipeline and JSON threshold metadata to the requested paths. Existing files cause a stop, preserving them. Reload and verify exact probability and prediction agreement on validation examples.</pre></div><div class='cell'><div class='tag'>Code Cell 44</div><pre>artifact_dir=Path(&quot;artifacts&quot;)
+pipeline_path=artifact_dir/&quot;classification_pipeline.joblib&quot;
+metadata_path=artifact_dir/&quot;classification_metadata.json&quot;
+if pipeline_path.exists() or metadata_path.exists():
+    raise FileExistsError(f&quot;Refusing to overwrite existing files: {pipeline_path} or {metadata_path}&quot;)
+artifact_dir.mkdir(parents=True,exist_ok=True)
+metadata={
+&quot;selected_model&quot;:winner,&quot;decision_threshold&quot;:best_threshold,&quot;target&quot;:TARGET,
+&quot;labels&quot;:{&quot;0&quot;:&quot;Not canceled&quot;,&quot;1&quot;:&quot;Canceled&quot;},
+&quot;prediction_point&quot;:&quot;Initial booking creation or confirmation before arrival and post-booking updates&quot;,
+&quot;feature_columns&quot;:primary_cols,&quot;excluded_columns&quot;:[c for c in DROP_PRIMARY if c in df_features],
+&quot;random_state&quot;:RANDOM_STATE,&quot;dataset&quot;:str(DATA_PATH),
+&quot;created_utc&quot;:datetime.now(timezone.utc).isoformat(),
+}
+joblib.dump(final_pipeline,pipeline_path)
+metadata_path.write_text(json.dumps(metadata,indent=2),encoding=&quot;utf-8&quot;)
+loaded=joblib.load(pipeline_path); loaded_metadata=json.loads(metadata_path.read_text(encoding=&quot;utf-8&quot;))
+sample=X_val_primary.head(min(100,len(X_val_primary)))
+original_probability=final_pipeline.predict_proba(sample)
+loaded_probability=loaded.predict_proba(sample)
+assert np.array_equal(original_probability,loaded_probability)
+assert np.array_equal(original_probability[:,1]&gt;=best_threshold,loaded_probability[:,1]&gt;=loaded_metadata[&quot;decision_threshold&quot;])
+print(&quot;Pipeline:&quot;,pipeline_path.resolve())
+print(&quot;Metadata:&quot;,metadata_path.resolve())
+print(&quot;Probability and prediction reproduction: exact&quot;)</pre></div><div class='cell md'><div class='tag'>Markdown Cell 45</div><pre>**Interpretation.** The artifact paths are relative to the notebookÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢s current working directory. The check prevents overwriting existing artifact files; inspect the destination before running this cell.</pre></div><div class='cell md'><div class='tag'>Markdown Cell 46</div><pre>## Final review checklist
+
+- Prediction is defined at initial booking creation/confirmation; validate each retained feature&#x27;s timestamp.
+- ReservationStatus and ReservationStatusDate directly reveal outcome. AssignedRoomType, BookingChanges, and DaysInWaitingList may reflect later operations.
+- RequiredCarParkingSpaces is excluded per the supplied brief. Its empirical rate is shown on training rows and should be checked against collection timing and policy rules.
+- Agent, Company, has_agent, and has_company are excluded provisionally as identifiers or derived identifier flags.
+- total_nights and has_children are documented, recomputed, and checked as deterministic duplicates. total_guests is retained as a compact group-size feature.
+- ADR is excluded from the primary model and tested in a sensitivity; a performance lift does not establish safe timing.
+- Error examples and permutation importance are diagnostics, not causal explanations.
+- PCA and LDA are comparisons, not automatic improvements.
+- No model performance claims are made until this notebook is run with the dataset and dependencies available.</pre></div></body></html>
